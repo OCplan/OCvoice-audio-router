@@ -364,18 +364,20 @@ impl RestreamSupervisor {
             };
 
             let failure = if let Some(child) = child {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    if self.lock_inner().stopping {
-                        self.clear_supervisor_task();
-                        return;
-                    }
-                    match child.lock().await.try_wait() {
-                        Ok(None) => continue,
-                        Ok(Some(status)) => {
-                            break format!("restream engine exited unexpectedly with {status}");
+                match child.lock().await.wait().await {
+                    Ok(status) => {
+                        if self.lock_inner().stopping {
+                            self.clear_supervisor_task();
+                            return;
                         }
-                        Err(error) => break format!("failed to monitor restream engine: {error}"),
+                        format!("restream engine exited unexpectedly with {status}")
+                    }
+                    Err(error) => {
+                        if self.lock_inner().stopping {
+                            self.clear_supervisor_task();
+                            return;
+                        }
+                        format!("failed to monitor restream engine: {error}")
                     }
                 }
             } else {
@@ -687,10 +689,11 @@ async fn stop_child(child: &SharedChild) -> Result<(), String> {
 
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let sent_sigterm = std::process::Command::new("kill")
+        let sent_sigterm = Command::new("kill")
             .arg("-TERM")
             .arg(pid.to_string())
             .status()
+            .await
             .is_ok_and(|status| status.success());
         if !sent_sigterm {
             child

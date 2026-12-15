@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::formats::FormatOptions;
@@ -85,6 +86,13 @@ struct ReleaseAsset {
 // ── Mixer ────────────────────────────────────────────────────────────
 // One stream per device, mixing all active channel pairs in its callback.
 
+/// Short linear ramp (~1.3 ms at 48 kHz) at clip edges to prevent audible clicks.
+const FADE_FRAMES: usize = 64;
+/// Stack-allocated finished-pair cap per RT callback; avoids heap allocation on the audio thread.
+const MAX_FINISHED_PAIRS: usize = 64;
+/// Pre-allocated retired buffer slots drained on the control thread so the RT callback never calls free().
+const RETIRED_BUFFER_CAP: usize = 64;
+
 /// Per-pair audio data: stereo interleaved samples + playback position
 struct PairAudio {
     /// Stereo interleaved PCM (L, R, L, R, ...)
@@ -97,6 +105,101 @@ struct PairAudio {
 struct DeviceMixer {
     /// Active channel pair playback slots
     pairs: HashMap<usize, PairAudio>,
+    /// Completed sample buffers parked here by the RT callback and freed on the control thread
+    retired: Vec<Arc<Vec<f32>>>,
+}
+
+impl DeviceMixer {
+    fn new() -> Self {
+        Self {
+            pairs: HashMap::with_capacity(16),
+            retired: Vec::with_capacity(RETIRED_BUFFER_CAP),
+        }
+    }
+}
+
+/// Mix all active channel pairs into `data` without heap allocation or deallocation.
+fn mix_audio_block(mx: &mut DeviceMixer, data: &mut [f32], total_ch: usize) {
+    data.fill(0.0);
+    if total_ch < 2 || mx.pairs.is_empty() {
+        return;
+    }
+
+    let frame_count = data.len() / total_ch;
+    let mut finished_pairs = [0usize; MAX_FINISHED_PAIRS];
+    let mut finished_count = 0usize;
+
+    for (&pair_idx, pair) in mx.pairs.iter_mut() {
+        let left_ch = pair_idx * 2;
+        let right_ch = left_ch + 1;
+
+        if right_ch >= total_ch {
+            continue;
+        }
+
+        let stereo_len = pair.samples.len();
+        let total_frames = stereo_len / 2;
+        if pair.position >= stereo_len || total_frames == 0 {
+            if finished_count < MAX_FINISHED_PAIRS {
+                finished_pairs[finished_count] = pair_idx;
+                finished_count += 1;
+            }
+            continue;
+        }
+
+        let fade_len = FADE_FRAMES.min(total_frames / 2).max(1);
+        let start_frame = pair.position / 2;
+        let remaining_frames = total_frames.saturating_sub(start_frame);
+        let frames_to_play = frame_count.min(remaining_frames);
+
+        for frame in 0..frames_to_play {
+            let abs_frame = start_frame + frame;
+            let stereo_pos = abs_frame * 2;
+            let mut l = pair.samples[stereo_pos];
+            let mut r = pair.samples[stereo_pos + 1];
+
+            // Apply short linear fade-in / fade-out at clip boundaries to avoid clicks.
+            let gain = if abs_frame < fade_len {
+                abs_frame as f32 / fade_len as f32
+            } else if abs_frame + fade_len >= total_frames {
+                (total_frames - 1 - abs_frame) as f32 / fade_len as f32
+            } else {
+                1.0
+            };
+            l *= gain;
+            r *= gain;
+
+            let out_base = frame * total_ch;
+            data[out_base + left_ch] = (data[out_base + left_ch] + l).clamp(-1.0, 1.0);
+            data[out_base + right_ch] = (data[out_base + right_ch] + r).clamp(-1.0, 1.0);
+        }
+
+        pair.position += frames_to_play * 2;
+        if pair.position >= total_frames * 2 && finished_count < MAX_FINISHED_PAIRS {
+            finished_pairs[finished_count] = pair_idx;
+            finished_count += 1;
+        }
+    }
+
+    for &pair_idx in &finished_pairs[..finished_count] {
+        if let Some(done) = mx.pairs.remove(&pair_idx) {
+            // Park inside pre-allocated capacity so the RT callback never invokes malloc/free.
+            if mx.retired.len() < mx.retired.capacity() {
+                mx.retired.push(done.samples);
+            }
+        }
+    }
+}
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .expect("Failed to initialize HTTP client")
+    })
 }
 
 /// Per-device state held by the audio thread
@@ -325,9 +428,7 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                             buffer_size: cpal::BufferSize::Default,
                         };
 
-                        let mixer = Arc::new(Mutex::new(DeviceMixer {
-                            pairs: HashMap::new(),
-                        }));
+                        let mixer = Arc::new(Mutex::new(DeviceMixer::new()));
 
                         let mixer_cb = mixer.clone();
                         let total_ch = channels as usize;
@@ -336,57 +437,10 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                             .build_output_stream(
                                 &config,
                                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                                    // Zero the output buffer
-                                    for s in data.iter_mut() {
-                                        *s = 0.0;
-                                    }
-
-                                    let mut mx = mixer_cb.lock().unwrap();
-                                    let frame_count = data.len() / total_ch;
-                                    let mut finished_pairs = Vec::new();
-
-                                    for (&pair_idx, pair) in mx.pairs.iter_mut() {
-                                        let left_ch = pair_idx * 2;
-                                        let right_ch = left_ch + 1;
-
-                                        if left_ch >= total_ch || right_ch >= total_ch {
-                                            continue;
-                                        }
-
-                                        let stereo_len = pair.samples.len();
-                                        for frame in 0..frame_count {
-                                            let stereo_pos = pair.position + frame * 2;
-                                            if stereo_pos >= stereo_len {
-                                                finished_pairs.push(pair_idx);
-                                                break;
-                                            }
-                                            let l = pair.samples[stereo_pos];
-                                            let r = if stereo_pos + 1 < stereo_len {
-                                                pair.samples[stereo_pos + 1]
-                                            } else {
-                                                l
-                                            };
-                                            // Mix into output (additive — pairs don't overlap channels)
-                                            data[frame * total_ch + left_ch] += l;
-                                            data[frame * total_ch + right_ch] += r;
-                                        }
-
-                                        // Advance position
-                                        let frames_played = frame_count.min(
-                                            (stereo_len - pair.position).div_ceil(2),
-                                        );
-                                        pair.position += frames_played * 2;
-
-                                        // Check if done
-                                        if pair.position >= stereo_len
-                                            && !finished_pairs.contains(&pair_idx)
-                                        {
-                                            finished_pairs.push(pair_idx);
-                                        }
-                                    }
-
-                                    for pair_idx in finished_pairs {
-                                        mx.pairs.remove(&pair_idx);
+                                    // Non-blocking lock: never stall the OS real-time audio thread.
+                                    match mixer_cb.try_lock() {
+                                        Ok(mut mx) => mix_audio_block(&mut mx, data, total_ch),
+                                        Err(_) => data.fill(0.0),
                                     }
                                 },
                                 |err| eprintln!("[AudioRouter] Stream error: {err}"),
@@ -415,17 +469,23 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                     }
                 }
 
-                // Insert pair audio into the device mixer
+                // Insert pair audio into the device mixer and drain retired buffers off the RT thread.
                 if let Some(ds) = devices.get(&device_index) {
-                    let mut mx = ds.mixer.lock().unwrap();
-                    mx.pairs.insert(
-                        channel_pair,
-                        PairAudio {
-                            samples: Arc::new(stereo_pcm),
-                            position: 0,
-                        },
-                    );
-                    let pair_count = mx.pairs.len();
+                    let (replaced, retired, pair_count) = {
+                        let mut mx = ds.mixer.lock().unwrap();
+                        let replaced = mx.pairs.insert(
+                            channel_pair,
+                            PairAudio {
+                                samples: Arc::new(stereo_pcm),
+                                position: 0,
+                            },
+                        );
+                        let retired: Vec<_> = mx.retired.drain(..).collect();
+                        let pair_count = mx.pairs.len();
+                        (replaced, retired, pair_count)
+                    };
+                    drop(replaced);
+                    drop(retired);
                     active_pairs.store(pair_count, Ordering::Relaxed);
                     let _ = reply.send(Ok(duration_ms));
                 } else {
@@ -440,10 +500,15 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                 match channel_pair {
                     Some(pair) => {
                         if let Some(ds) = devices.get(&device_index) {
-                            let mut mx = ds.mixer.lock().unwrap();
-                            mx.pairs.remove(&pair);
-                            if mx.pairs.is_empty() {
-                                drop(mx);
+                            let (removed, retired, is_empty) = {
+                                let mut mx = ds.mixer.lock().unwrap();
+                                let removed = mx.pairs.remove(&pair);
+                                let retired: Vec<_> = mx.retired.drain(..).collect();
+                                (removed, retired, mx.pairs.is_empty())
+                            };
+                            drop(removed);
+                            drop(retired);
+                            if is_empty {
                                 devices.remove(&device_index);
                             }
                         }
@@ -543,23 +608,42 @@ async fn play_audio(
         ))?;
 
     let out_channels = config_range.channels();
-    let sample_rate = config_range.max_sample_rate().0;
+    let min_rate = config_range.min_sample_rate().0;
+    let max_rate = config_range.max_sample_rate().0;
 
-    // 2. Fetch audio over HTTP (async, on tokio runtime)
-    let audio_bytes = reqwest::get(&req.url)
+    // 2. Fetch audio over HTTP using the pooled client (async, on tokio runtime)
+    let audio_bytes = shared_http_client()
+        .get(&req.url)
+        .send()
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Fetch failed: {e}")))?
         .bytes()
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Read bytes failed: {e}")))?;
 
-    // 3. Decode MP3 → interleaved stereo PCM
-    let stereo_samples = decode_mp3_to_samples(&audio_bytes)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Decode: {e}")))?;
+    // 3. Decode MP3 → stereo PCM and match the hardware sample rate off the async worker threads
+    let raw_bytes = audio_bytes.to_vec();
+    let (stereo_samples, sample_rate) = tokio::task::spawn_blocking(move || -> Result<(Vec<f32>, u32), String> {
+        let decoded = decode_mp3_to_stereo(raw_bytes)?;
+        let target_rate = select_output_sample_rate(min_rate, max_rate, decoded.sample_rate);
+        let samples = if decoded.sample_rate == target_rate {
+            decoded.stereo_samples
+        } else {
+            resample_stereo(&decoded.stereo_samples, decoded.sample_rate, target_rate)
+        };
+        Ok((samples, target_rate))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Decode task failed: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Decode: {e}")))?;
 
-    // Calculate duration from decoded samples
+    // Calculate duration from output stereo frames and output sample rate
     let frame_count = stereo_samples.len() / 2;
-    let duration_ms = (frame_count as u64 * 1000) / sample_rate as u64;
+    let duration_ms = if sample_rate > 0 {
+        (frame_count as u64 * 1000) / sample_rate as u64
+    } else {
+        0
+    };
 
     // 4. Send stereo PCM to audio thread (mixer handles channel mapping)
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -632,10 +716,89 @@ async fn stop_playback(
     }))
 }
 
-// ── MP3 Decoder ──────────────────────────────────────────────────────
+// ── MP3 Decoder & Resampler ──────────────────────────────────────────
 
-fn decode_mp3_to_samples(data: &[u8]) -> Result<Vec<f32>, String> {
-    let cursor = Cursor::new(data.to_vec());
+struct DecodedAudio {
+    stereo_samples: Vec<f32>,
+    sample_rate: u32,
+}
+
+/// Prefer standard broadcast rates (48 kHz / 44.1 kHz) or exact source rate
+/// rather than blindly opening interfaces at 96/192 kHz.
+fn select_output_sample_rate(min_hz: u32, max_hz: u32, source_hz: u32) -> u32 {
+    if source_hz >= min_hz && source_hz <= max_hz && source_hz > 0 {
+        source_hz
+    } else if 48_000 >= min_hz && 48_000 <= max_hz {
+        48_000
+    } else if 44_100 >= min_hz && 44_100 <= max_hz {
+        44_100
+    } else if source_hz > 0 {
+        source_hz.clamp(min_hz, max_hz)
+    } else {
+        max_hz
+    }
+}
+
+/// Interleaved stereo resampler using 4-point Catmull-Rom cubic interpolation.
+fn resample_stereo(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
+    let in_frames = input.len() / 2;
+    if in_frames == 0 || from_rate == 0 || to_rate == 0 {
+        return Vec::new();
+    }
+    if from_rate == to_rate || in_frames == 1 {
+        return input[..in_frames * 2].to_vec();
+    }
+
+    let ratio = from_rate as f64 / to_rate as f64;
+    let out_frames = ((in_frames as f64 * to_rate as f64) / from_rate as f64).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    let max_idx = in_frames - 1;
+
+    #[inline]
+    fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        0.5 * ((2.0 * y1)
+            + (-y0 + y2) * t
+            + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+            + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+    }
+
+    for out_i in 0..out_frames {
+        let pos = out_i as f64 * ratio;
+        let base = (pos.floor() as usize).min(max_idx);
+        let frac = (pos - base as f64) as f32;
+
+        let i0 = base.saturating_sub(1);
+        let i1 = base;
+        let i2 = (base + 1).min(max_idx);
+        let i3 = (base + 2).min(max_idx);
+
+        let l = catmull_rom(
+            input[i0 * 2],
+            input[i1 * 2],
+            input[i2 * 2],
+            input[i3 * 2],
+            frac,
+        )
+        .clamp(-1.0, 1.0);
+        let r = catmull_rom(
+            input[i0 * 2 + 1],
+            input[i1 * 2 + 1],
+            input[i2 * 2 + 1],
+            input[i3 * 2 + 1],
+            frac,
+        )
+        .clamp(-1.0, 1.0);
+        out.push(l);
+        out.push(r);
+    }
+
+    out
+}
+
+fn decode_mp3_to_stereo(data: Vec<u8>) -> Result<DecodedAudio, String> {
+    let cursor = Cursor::new(data);
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
 
     let mut hint = Hint::new();
@@ -653,12 +816,15 @@ fn decode_mp3_to_samples(data: &[u8]) -> Result<Vec<f32>, String> {
     let mut format = probed.format;
     let track = format.default_track().ok_or("No default track")?;
     let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Decoder init failed: {e}"))?;
 
-    let mut all_samples: Vec<f32> = Vec::new();
+    let mut stereo_samples: Vec<f32> = Vec::new();
+    let mut reusable_buf: Option<(usize, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)> =
+        None;
 
     loop {
         let packet = match format.next_packet() {
@@ -679,14 +845,56 @@ fn decode_mp3_to_samples(data: &[u8]) -> Result<Vec<f32>, String> {
             .decode(&packet)
             .map_err(|e| format!("Decode error: {e}"))?;
         let spec = *decoded.spec();
+        if sample_rate == 0 {
+            sample_rate = spec.rate;
+        }
+        let channels = spec.channels.count().max(1);
         let num_frames = decoded.capacity();
 
-        let mut sample_buf = SampleBuffer::<f32>::new(num_frames as u64, spec);
+        let needs_new_buf = match reusable_buf {
+            Some((cap, prev_spec, _)) => cap < num_frames || prev_spec != spec,
+            None => true,
+        };
+        if needs_new_buf {
+            reusable_buf = Some((
+                num_frames,
+                spec,
+                SampleBuffer::<f32>::new(num_frames as u64, spec),
+            ));
+        }
+
+        let (_, _, ref mut sample_buf) = reusable_buf.as_mut().unwrap();
         sample_buf.copy_interleaved_ref(decoded);
-        all_samples.extend_from_slice(sample_buf.samples());
+        let raw = sample_buf.samples();
+
+        match channels {
+            2 => stereo_samples.extend_from_slice(raw),
+            1 => {
+                stereo_samples.reserve(raw.len() * 2);
+                for &s in raw {
+                    stereo_samples.push(s);
+                    stereo_samples.push(s);
+                }
+            }
+            ch => {
+                let frames = raw.len() / ch;
+                stereo_samples.reserve(frames * 2);
+                for f in 0..frames {
+                    stereo_samples.push(raw[f * ch]);
+                    stereo_samples.push(raw[f * ch + 1]);
+                }
+            }
+        }
     }
 
-    Ok(all_samples)
+    if sample_rate == 0 {
+        sample_rate = 48_000;
+    }
+
+    Ok(DecodedAudio {
+        stereo_samples,
+        sample_rate,
+    })
 }
 
 // ── HTTP Server ─────────────────────────────────────────────────────
@@ -789,8 +997,7 @@ async fn run_http_server(
 // ── Auto-Update ─────────────────────────────────────────────────────
 
 async fn check_for_update() -> Option<(String, String)> {
-    let client = reqwest::Client::new();
-    let resp = client
+    let resp = shared_http_client()
         .get("https://api.github.com/repos/OCplan/ocvoice-audio-router/releases?per_page=100")
         .header("User-Agent", "ocvoice-audio-router")
         .send()
@@ -1051,5 +1258,80 @@ mod update_tests {
         ])).unwrap();
         assert_eq!(select_update(releases, "0.3.2"), Some(("v0.4.0".into(), "app".into())));
         assert_eq!(select_update(vec![], "0.4.0"), None);
+    }
+}
+
+#[cfg(test)]
+mod audio_dsp_and_mixer_tests {
+    use super::*;
+
+    #[test]
+    fn sample_rate_selection_avoids_unnecessary_high_rate_upscaling() {
+        // 192 kHz capable USB audio interface receiving 24 kHz or 48 kHz speech
+        assert_eq!(select_output_sample_rate(44_100, 192_000, 48_000), 48_000);
+        assert_eq!(select_output_sample_rate(44_100, 192_000, 24_000), 48_000);
+        assert_eq!(select_output_sample_rate(44_100, 44_100, 24_000), 44_100);
+        assert_eq!(select_output_sample_rate(96_000, 192_000, 48_000), 96_000);
+    }
+
+    #[test]
+    fn stereo_resampler_preserves_duration_and_signal_accuracy() {
+        // 100 ms of 440 Hz stereo sine at 24 kHz → resampled to 48 kHz
+        let from_rate = 24_000u32;
+        let to_rate = 48_000u32;
+        let in_frames = 2_400usize;
+        let mut input = Vec::with_capacity(in_frames * 2);
+        for i in 0..in_frames {
+            let t = i as f64 / from_rate as f64;
+            let l = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5;
+            let r = (2.0 * std::f64::consts::PI * 880.0 * t).cos() as f32 * 0.5;
+            input.push(l);
+            input.push(r);
+        }
+
+        let output = resample_stereo(&input, from_rate, to_rate);
+        assert_eq!(output.len(), 4_800 * 2);
+
+        // Verify interior samples match analytical waveform within tight cubic error
+        let mut max_err_l = 0.0f32;
+        let mut max_err_r = 0.0f32;
+        for i in 16..(4_800 - 16) {
+            let t = i as f64 / to_rate as f64;
+            let exp_l = (2.0 * std::f64::consts::PI * 440.0 * t).sin() as f32 * 0.5;
+            let exp_r = (2.0 * std::f64::consts::PI * 880.0 * t).cos() as f32 * 0.5;
+            max_err_l = max_err_l.max((output[i * 2] - exp_l).abs());
+            max_err_r = max_err_r.max((output[i * 2 + 1] - exp_r).abs());
+        }
+        assert!(max_err_l < 0.005, "left channel cubic error too high: {max_err_l}");
+        assert!(max_err_r < 0.01, "right channel cubic error too high: {max_err_r}");
+    }
+
+    #[test]
+    fn rt_mixer_routes_pairs_applies_fades_clamps_and_retires_without_freeing() {
+        let mut mx = DeviceMixer::new();
+        let clip = Arc::new(vec![0.8f32; 256 * 2]);
+        let strong_ref = Arc::clone(&clip);
+        mx.pairs.insert(0, PairAudio { samples: clip, position: 0 });
+        mx.pairs.insert(1, PairAudio { samples: Arc::new(vec![1.5f32; 256 * 2]), position: 0 });
+
+        let mut out = vec![0.0f32; 256 * 4]; // 4-channel device (2 stereo pairs)
+        mix_audio_block(&mut mx, &mut out, 4);
+
+        // First frame starts at 0.0 (fade-in prevents pop)
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        // Middle frame reaches full amplitude on pair 0, clamped to 1.0 on pair 1
+        assert!((out[128 * 4] - 0.8).abs() < 1e-6);
+        assert!((out[128 * 4 + 1] - 0.8).abs() < 1e-6);
+        assert_eq!(out[128 * 4 + 2], 1.0);
+        assert_eq!(out[128 * 4 + 3], 1.0);
+        // Last frame ends at 0.0 (fade-out prevents pop)
+        assert_eq!(out[255 * 4], 0.0);
+        assert_eq!(out[255 * 4 + 1], 0.0);
+
+        // Finished clips are removed from active pairs and parked in `retired` (refcount still >= 2)
+        assert!(mx.pairs.is_empty());
+        assert_eq!(mx.retired.len(), 2);
+        assert_eq!(Arc::strong_count(&strong_ref), 2);
     }
 }
