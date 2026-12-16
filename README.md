@@ -105,7 +105,10 @@ video binaries, verifies their digests and capabilities, and signs/notarizes
 macOS bundles. A raw Cargo build alone does not include these components.
 
 For development, `PORT`, `RESTREAM_CONVEX_URL`, `RESTREAM_ENGINE_PATH`,
-`RESTREAM_FFMPEG_PATH` and `RESTREAM_RTMP_PORT` override defaults. The ignored
+`RESTREAM_FFMPEG_PATH` and `RESTREAM_RTMP_PORT` override defaults. Pairing accepts the built-in service, `https://api.ocvoice.dk`
+or an explicit local test server at `http://127.0.0.1:<port>`. A paired device
+keeps its original service. Remove the override if it conflicts with the saved pairing.
+The ignored
 `setup_browser_preview` test serves synthetic pairing data on port 19876 for
 manual UI checks; it never contacts the product backend.
 

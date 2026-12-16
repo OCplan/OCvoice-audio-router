@@ -15,6 +15,22 @@ use crate::AppState;
 const TAIL_LIMIT: usize = 50;
 // Public deployment used by the OCvoice web client; HTTP actions use .site.
 const PRODUCT_BACKEND: &str = "https://pastel-bandicoot-601.convex.site";
+const PUBLIC_API: &str = "https://api.ocvoice.dk";
+
+// A persisted device token belongs to the origin that issued it. A developer
+// override must never forward that token to another backend.
+fn pairing_origin(requested: Option<&str>, persisted: &PersistedConfig) -> Option<String> {
+    let saved = persisted.convex_site_url.as_deref().unwrap_or(PRODUCT_BACKEND);
+    let origin = requested.unwrap_or(saved).trim_end_matches('/');
+    if persisted.device_token.is_some() && origin != saved.trim_end_matches('/') {
+        return None;
+    }
+    let local = requested.is_some() && origin.strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .is_some_and(|port| port != 0 && origin == format!("http://127.0.0.1:{port}"));
+    (matches!(origin, PRODUCT_BACKEND | PUBLIC_API) || local).then(|| origin.to_owned())
+}
+
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -111,11 +127,8 @@ impl RestreamConfig {
             eprintln!("[Restream] Could not load persisted config: {error}");
             PersistedConfig::default()
         });
-        let convex_site_url = std::env::var("RESTREAM_CONVEX_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| persisted.convex_site_url.clone())
-            .or_else(|| Some(PRODUCT_BACKEND.to_string()));
+        let requested = std::env::var("RESTREAM_CONVEX_URL").ok();
+        let convex_site_url = pairing_origin(requested.as_deref(), &persisted);
         let engine_path = std::env::var_os("RESTREAM_ENGINE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(default_engine_path);
@@ -898,6 +911,25 @@ mod tests {
 mod http_tests {
     use super::*;
     use axum::{routing::post, Router};
+
+    #[test]
+    fn pairing_targets_are_explicit_and_credentials_cannot_cross_origins() {
+        let mut config = PersistedConfig::default();
+        assert_eq!(pairing_origin(None, &config).as_deref(), Some(PRODUCT_BACKEND));
+        assert_eq!(pairing_origin(Some(PUBLIC_API), &config).as_deref(), Some(PUBLIC_API));
+        let local = "http://127.0.0.1:8123";
+        assert_eq!(pairing_origin(Some(local), &config).as_deref(), Some(local));
+        for bad in ["", "http://127.0.0.1:0", "http://127.0.0.1:80@other.invalid",
+                    "https://api.ocvoice.dk.attacker.invalid", "https://api.ocvoice.dk/path"] {
+            assert!(pairing_origin(Some(bad), &config).is_none());
+        }
+        config.device_token = Some("fixture".to_owned());
+        assert!(pairing_origin(Some(local), &config).is_none());
+        assert!(pairing_origin(Some(PUBLIC_API), &config).is_none());
+        config.convex_site_url = Some(local.to_owned());
+        assert!(pairing_origin(None, &config).is_none());
+        assert_eq!(pairing_origin(Some(local), &config).as_deref(), Some(local));
+    }
 
     async fn serve(app: Router) -> (String, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

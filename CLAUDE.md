@@ -168,7 +168,8 @@ YouTube broadcast is live.
 Pairing calls the product HTTP action directly with a JSON body. Do not put the
 one-time code in process arguments or log response bodies. The default public
 backend matches the deployed OCvoice web client; test fixtures override it with
-a local server. Pairing and engine lifecycle operations share a lock. Persist a
+a local server. Keep allowed origins in `pairing_origin` and test that a saved
+credential cannot move to another origin. Pairing and engine lifecycle operations share a lock. Persist a
 new credential successfully before reporting the computer as linked.
 
 `cargo test setup_browser_preview -- --ignored --nocapture` serves synthetic
