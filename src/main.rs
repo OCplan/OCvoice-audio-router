@@ -110,6 +110,13 @@ struct DeviceMixer {
 }
 
 impl DeviceMixer {
+    // Keep the callback's reserved slots intact. Drop samples after unlocking.
+    fn drain_retired(&mut self) -> Vec<Arc<Vec<f32>>> {
+        let mut retired = Vec::new();
+        retired.append(&mut self.retired);
+        retired
+    }
+
     fn new() -> Self {
         Self {
             pairs: HashMap::with_capacity(16),
@@ -480,7 +487,7 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                                 position: 0,
                             },
                         );
-                        let retired: Vec<_> = mx.retired.drain(..).collect();
+                        let retired = mx.drain_retired();
                         let pair_count = mx.pairs.len();
                         (replaced, retired, pair_count)
                     };
@@ -503,7 +510,7 @@ fn run_audio_thread(mut rx: mpsc::UnboundedReceiver<AudioCmd>) {
                             let (removed, retired, is_empty) = {
                                 let mut mx = ds.mixer.lock().unwrap();
                                 let removed = mx.pairs.remove(&pair);
-                                let retired: Vec<_> = mx.retired.drain(..).collect();
+                                let retired = mx.drain_retired();
                                 (removed, retired, mx.pairs.is_empty())
                             };
                             drop(removed);
@@ -1332,6 +1339,11 @@ mod audio_dsp_and_mixer_tests {
         // Finished clips are removed from active pairs and parked in `retired` (refcount still >= 2)
         assert!(mx.pairs.is_empty());
         assert_eq!(mx.retired.len(), 2);
+        let capacity = mx.retired.capacity();
+        let drained = mx.drain_retired();
+        assert_eq!(drained.len(), 2);
+        assert!(mx.retired.is_empty());
+        assert_eq!(mx.retired.capacity(), capacity);
         assert_eq!(Arc::strong_count(&strong_ref), 2);
     }
 }
