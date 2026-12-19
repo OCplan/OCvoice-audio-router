@@ -13,7 +13,7 @@ axum = { version = "0.7", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.5", features = ["cors"] }
 # Audio decoding (MP3 → PCM)
-symphonia = { version = "0.5", features = ["mp3"] }
+symphonia = { version = "0.6", features = ["mp3"] }
 # HTTP client to fetch audio URLs
 reqwest = { version = "0.12", features = ["rustls-tls", "json"], default-features = false }
 # JSON serialization
