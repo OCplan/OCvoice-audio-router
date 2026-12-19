@@ -7,7 +7,7 @@ license = "GPL-3.0"
 
 [dependencies]
 # Audio device access (cross-platform: CoreAudio on macOS, WASAPI on Windows, ALSA on Linux)
-cpal = "0.15"
+cpal = "0.18"
 # HTTP server
 axum = { version = "0.7", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
