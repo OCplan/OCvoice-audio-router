@@ -27,6 +27,14 @@ function problem(en, dk = en) {
   $('problem').textContent = message;
   $('problem').hidden = !message;
 }
+const broadcast = {
+  idle: ['Connection running · waiting for a broadcast in OCvoice','Forbindelsen kører · venter på en udsendelse i OCvoice'],
+  videoAway: ['Waiting for video from your video program','Venter på video fra jeres videoprogram'],
+  starting: ['Starting the YouTube broadcasts…','Starter YouTube-udsendelserne…'],
+  sending: ['Sending picture and translated sound to YouTube','Sender billede og oversat lyd til YouTube'],
+  sourceAway: ['Sending picture without sound · waiting for translated sound from OCvoice','Sender billede uden lyd · venter på oversat lyd fra OCvoice'],
+  failed: ['A YouTube broadcast has stopped. See which one in OCvoice.','En YouTube-udsendelse er stoppet. Se hvilken i OCvoice.'],
+};
 function render() {
   const running = state && ['running','starting'].includes(state.status);
   const ready = state && state.engineAvailable && state.videoSupportAvailable;
@@ -41,7 +49,7 @@ function render() {
   $('obs-server').value = state.obsServer;
   $('obs-key').value = state.obsStreamKey;
   $('status').textContent = !ready ? tr('App components missing. Reinstall the complete app.','Appdele mangler. Installér hele appen igen.')
-    : running ? tr('Connection running · check video in OCvoice','Forbindelsen kører · kontrollér video i OCvoice')
+    : running ? tr(...(broadcast[state.broadcast] || ['Connection running · check video in OCvoice','Forbindelsen kører · kontrollér video i OCvoice']))
     : state.status === 'errored' ? tr('Connection interrupted. Stop and start it again.','Forbindelsen blev afbrudt. Stop og start den igen.')
     : state.deviceLinked ? tr('Computer connected · connection stopped','Computer forbundet · forbindelsen er stoppet')
     : tr('Ready to connect this computer','Klar til at forbinde denne computer');

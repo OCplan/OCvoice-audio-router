@@ -176,6 +176,12 @@ jobs:
           gzip -dc "${DEPS_DIR}/ffmpeg.gz" > "${DEPS_DIR}/ffmpeg"
           chmod +x "${DEPS_DIR}/ocvoice-restream-engine" "${DEPS_DIR}/ffmpeg"
 
+          # The right bytes can still be an engine that cannot run: 0.1.1 exited
+          # on its first WebRTC connection. The x64 slice cannot execute its own.
+          if [[ "${BUILD_TARGET}" == "aarch64-apple-darwin" ]]; then
+            "${DEPS_DIR}/ocvoice-restream-engine" check
+          fi
+
           # Fail-closed distribution + capability gate. A --enable-nonfree ffmpeg
           # is NOT redistributable (bundling it would violate its license); the
           # engine also needs rtmps/TLS to push to YouTube. Point FFMPEG_URL_* at
@@ -328,6 +334,8 @@ jobs:
           # the artifact we publish, so an unverified download would be distributed
           # as ours. Unconditional by design.
           printf '%s  %s\n' "${ENGINE_SHA256_WINDOWS_X64}" "${DEPS_DIR}/ocvoice-restream-engine.exe" | sha256sum --check
+          # The right bytes can still be an engine that cannot run.
+          "${DEPS_DIR}/ocvoice-restream-engine.exe" check
 
           curl --fail --location --retry 3 "${FFMPEG_URL_WIN}" --output "${DEPS_DIR}/ffmpeg.gz"
           printf '%s  %s\n' "${FFMPEG_SHA256_WIN}" "${DEPS_DIR}/ffmpeg.gz" | sha256sum --check
@@ -385,6 +393,8 @@ jobs:
           printf '%s  %s\n' "${FFMPEG_SHA256_LINUX}" "${DEPS_DIR}/ffmpeg.gz" | sha256sum --check
           gzip -dc "${DEPS_DIR}/ffmpeg.gz" > "${DEPS_DIR}/ffmpeg"
           chmod +x "${DEPS_DIR}/ocvoice-restream-engine" "${DEPS_DIR}/ffmpeg"
+          # The right bytes can still be an engine that cannot run.
+          "${DEPS_DIR}/ocvoice-restream-engine" check
 
           # Fail-closed distribution + capability gate (see the macOS step):
           # reject a non-redistributable --enable-nonfree build, require rtmps/TLS.

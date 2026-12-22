@@ -1,6 +1,6 @@
 use axum::{extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,9 @@ use tokio::task::JoinHandle;
 use crate::AppState;
 
 const TAIL_LIMIT: usize = 50;
+// The engine prints this line whenever an output changes. Engines before
+// 0.1.2 never do, and the page then says only that the connection runs.
+const ENGINE_STATUS_LINE: &str = "restream-status ";
 // Public deployment used by the OCvoice web client; HTTP actions use .site.
 const PRODUCT_BACKEND: &str = "https://pastel-bandicoot-601.convex.site";
 const PUBLIC_API: &str = "https://api.ocvoice.dk";
@@ -50,6 +53,7 @@ struct RestreamInner {
     persisted: PersistedConfig,
     status: RestreamStatus,
     child: Option<SharedChild>,
+    outputs: Option<HashMap<String, EngineOutput>>,
     supervisor_task: Option<JoinHandle<()>>,
     tail: VecDeque<String>,
     stopping: bool,
@@ -63,6 +67,33 @@ enum RestreamStatus {
     Starting,
     Running { since_unix: u64 },
     Errored { message: String },
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct EngineOutput {
+    state: String,
+    source_away: bool,
+    video_away: bool,
+}
+
+/// What the broadcasts are doing, worst news first: one language in trouble
+/// must not hide behind the others.
+fn broadcast_summary(outputs: &HashMap<String, EngineOutput>) -> &'static str {
+    let any = |matches: fn(&EngineOutput) -> bool| outputs.values().any(matches);
+    if outputs.is_empty() {
+        "idle"
+    } else if any(|output| output.state == "error") {
+        "failed"
+    } else if any(|output| output.video_away) {
+        "videoAway"
+    } else if any(|output| output.state != "live") {
+        "starting"
+    } else if any(|output| output.source_away) {
+        "sourceAway"
+    } else {
+        "sending"
+    }
 }
 
 struct RestreamConfig {
@@ -194,6 +225,7 @@ impl RestreamSupervisor {
                 persisted,
                 status,
                 child: None,
+                outputs: None,
                 supervisor_task: None,
                 tail,
                 stopping: false,
@@ -339,6 +371,7 @@ impl RestreamSupervisor {
         {
             let mut inner = self.lock_inner();
             inner.child = Some(child);
+            inner.outputs = None;
             inner.status = RestreamStatus::Running {
                 since_unix: unix_now(),
             };
@@ -361,6 +394,10 @@ impl RestreamSupervisor {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(status) = line.strip_prefix(ENGINE_STATUS_LINE) {
+                    supervisor.lock_inner().outputs = serde_json::from_str(status).ok();
+                    continue;
+                }
                 supervisor.push_tail(format!("[{label}] {line}"));
             }
         });
@@ -533,6 +570,9 @@ impl RestreamSupervisor {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "status": status.status,
+            "broadcast": matches!(inner.status, RestreamStatus::Running { .. })
+                .then(|| inner.outputs.as_ref().map(broadcast_summary))
+                .flatten(),
             "deviceLinked": status.device_linked,
             "orgName": inner.persisted.org_name,
             "engineAvailable": inner.config.engine_path.is_file(),
@@ -876,6 +916,48 @@ mod tests {
         fs::remove_dir_all(test_dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn setup_page_says_what_the_broadcasts_are_doing() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "ocvoice-restream-outputs-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&test_dir).unwrap();
+        let engine_path = test_dir.join("stub-engine.sh");
+        fs::write(
+            &engine_path,
+            "#!/bin/sh\necho 'restream-status {\"en\":{\"state\":\"live\",\"sourceAway\":true,\"videoAway\":false}}'\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&engine_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let supervisor = RestreamSupervisor::new(
+            RestreamConfig {
+                convex_site_url: Some("https://example.invalid".to_string()),
+                engine_path,
+                ffmpeg_path: None,
+                rtmp_port: 1935,
+                persistence_path: test_dir.join("restream.json"),
+            },
+            PersistedConfig {
+                device_token: Some("test-device-token-secret".to_string()),
+                ..PersistedConfig::default()
+            },
+        );
+        assert!(supervisor.setup_status().await["broadcast"].is_null());
+        supervisor.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while supervisor.setup_status().await["broadcast"] != "sourceAway" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("engine status never reached the setup page");
+        supervisor.stop().await.unwrap();
+        assert!(supervisor.setup_status().await["broadcast"].is_null());
+        fs::remove_dir_all(test_dir).unwrap();
+    }
+
     async fn wait_for_status(supervisor: &RestreamSupervisor, expected: &str, timeout: Duration) {
         let result = tokio::time::timeout(timeout, async {
             loop {
@@ -1039,6 +1121,22 @@ mod http_tests {
         assert!(supervisor.pair("TEST2345".into(), None).await.is_err());
         assert!(!supervisor.status().await.device_linked);
         backend_task.abort(); fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn broadcast_summary_reports_the_worst_language() {
+        let summary = |json: &str| broadcast_summary(&serde_json::from_str(json).unwrap());
+        let live = r#""da":{"state":"live","sourceAway":false,"videoAway":false}"#;
+        assert_eq!(summary("{}"), "idle");
+        assert_eq!(summary(&format!("{{{live}}}")), "sending");
+        for (output, expected) in [
+            (r#"{"state":"live","sourceAway":true}"#, "sourceAway"),
+            (r#"{"state":"recovering"}"#, "starting"),
+            (r#"{"state":"connecting","videoAway":true}"#, "videoAway"),
+            (r#"{"state":"error","futureField":1}"#, "failed"),
+        ] {
+            assert_eq!(summary(&format!("{{{live},\"en\":{output}}}")), expected);
+        }
     }
 
     #[test]

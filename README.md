@@ -50,11 +50,14 @@ running OBS. Keep OCvoice Audio Router open while broadcasting.
    `rtmp://127.0.0.1:1935/live` and **Stream Key** to `ocvoice`. Copy buttons
    are available on the setup page. Use H.264 video and start streaming in OBS.
    The stream key here is a local label; it is not your YouTube stream key.
+   From version 0.4.2, video is accepted from this computer only.
 6. Open each YouTube viewer link from OCvoice. Check the picture, translated
    language and sound together. A running app connection alone does not prove
    video is arriving or YouTube is live.
-7. End the broadcasts in OCvoice, stop streaming in OBS, and click **Stop
-   connection** in the app's setup page.
+   From version 0.4.2, the YouTube broadcast stays on air without sound if the
+   broadcast in OCvoice is stopped or drops out, and continues when it is back.
+7. When the service is over, end the session in OCvoice, stop streaming in OBS,
+   and click **Stop connection** in the app's setup page.
 
 Other video programs must support sending RTMP video with the same fields.
 The app does not discover cameras automatically. To connect another OCvoice

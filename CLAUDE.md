@@ -134,7 +134,8 @@ The complete app includes sidecars:
 Both sidecars are fetched at build time and gated fail-closed before anything is
 signed: the engine against a pinned tag and a pinned SHA-256 (the `ENGINE_*`
 block at the top of the workflow — the tag and all four digests are one unit
-and move together), and `ffmpeg` against two checks — it must not be
+and move together) and against running its own `check` command, which sets up a
+WebRTC connection; and `ffmpeg` against two checks — it must not be
 `--enable-nonfree`, because a non-redistributable build cannot legally ship
 inside a GPL-3.0 app, and it must support `rtmps`, because the push target needs
 TLS.
@@ -163,7 +164,9 @@ It only calls same-origin localhost routes. Keep the CSP and frame denial: the
 page must not load remote scripts or be embedded by another website.
 `/restream/setup` exposes safe UI status and OBS fields, never credentials or raw
 engine diagnostics. Running means the process is running, not that video or a
-YouTube broadcast is live.
+YouTube broadcast is live. What the broadcasts are doing is the separate
+`broadcast` field, derived from the engine's `restream-status` line (engine
+0.1.2 and later); that prefix and its fields are a contract with the engine.
 
 Pairing calls the product HTTP action directly with a JSON body. Do not put the
 one-time code in process arguments or log response bodies. The default public
