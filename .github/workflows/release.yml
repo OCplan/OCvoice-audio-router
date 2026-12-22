@@ -21,11 +21,11 @@ env:
   # There is deliberately no repo-var or dispatch-input override: an override
   # would change the signed payload without changing this file, and would
   # invalidate the digests below with no diff to review.
-  ENGINE_VERSION: restream-engine-v0.1.1
-  ENGINE_SHA256_DARWIN_ARM64: 5537d7a85cae437d8634244e0ed7ee87caf6196467ba9425eb35ff77f3557d63
-  ENGINE_SHA256_DARWIN_X64: 2cc023cd98e3763b0ef81cbab2ed7be24d3c69c1896c4b831d1bac111561cefb
-  ENGINE_SHA256_WINDOWS_X64: aa6562d58e7831930be91dad75f4423d46ef9db859e9714015af5aa62c2674aa
-  ENGINE_SHA256_LINUX_X64: d64c1f6c6b2ccc7924c0b76608cb14fd98bfc1f349519caa212bf1616f1df0ef
+  ENGINE_VERSION: restream-engine-v0.1.3
+  ENGINE_SHA256_DARWIN_ARM64: cb209c5820c3bf1860e1008c3d996d93cb51cafe806a9d03d23ed53aeac596c8
+  ENGINE_SHA256_DARWIN_X64: 9c79e8b424a7b152bd0561fc3d17e3bbf2fb15c9571182145e4ad4e4d33cb8e5
+  ENGINE_SHA256_WINDOWS_X64: 78bf7ec2259f770beefc4233ef57e0584bbf6752fc166088dfb15d8e2c954269
+  ENGINE_SHA256_LINUX_X64: 838b18a3e97e4f39f855be6e7fb1d46dd64d0c682a6cd533cdc0c05e2efaf051
 
 jobs:
   # Refuse to build anything whose version numbers disagree, before the matrix
